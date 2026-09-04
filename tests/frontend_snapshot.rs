@@ -9,3 +9,11 @@ fn bundled_frontend_matches_fixture() {
         "Bundled frontend template diverged from recorded snapshot"
     );
 }
+
+#[test]
+fn frontend_bundle_does_not_include_fetch_debug_logging() {
+    assert!(
+        !BUNDLED.contains("Fetched payload"),
+        "frontend bundle should not log fetched API payloads"
+    );
+}

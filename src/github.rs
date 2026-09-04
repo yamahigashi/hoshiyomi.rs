@@ -3,13 +3,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, TimeZone, Utc};
-use reqwest::{Client, StatusCode, Url, header};
+use reqwest::{Client, Response, StatusCode, Url, header};
 use serde::Deserialize;
 use thiserror::Error;
 
 use crate::config::Config;
 
 const PER_PAGE: usize = 100;
+const MAX_TRANSIENT_RETRIES: usize = 3;
+const TRANSIENT_RETRY_BASE_DELAY: Duration = Duration::from_millis(25);
 const STAR_ACCEPT_HEADER: &str =
     "application/vnd.github.star+json, application/vnd.github.mercy-preview+json";
 
@@ -137,7 +139,7 @@ impl GitHubClient {
                 .append_pair("per_page", &PER_PAGE.to_string())
                 .append_pair("page", &page.to_string());
 
-            let response = self.client.get(url).send().await.map_err(|e| anyhow!(e))?;
+            let response = send_with_transient_retries(|| self.client.get(url.clone())).await?;
             self.rate_limit.update(response.headers());
             match response.status() {
                 StatusCode::OK => {
@@ -162,7 +164,7 @@ impl GitHubClient {
                 }
                 StatusCode::UNAUTHORIZED => return Err(GitHubApiError::Auth),
                 StatusCode::FORBIDDEN => {
-                    if let Some(wait) = parse_retry_after(&response) {
+                    if let Some(wait) = parse_rate_limit_wait(&response) {
                         return Err(GitHubApiError::RateLimited(wait));
                     }
                     return Err(GitHubApiError::Forbidden);
@@ -203,18 +205,20 @@ impl GitHubClient {
                 .append_pair("per_page", &PER_PAGE.to_string())
                 .append_pair("page", &page.to_string());
 
-            let mut request = self.client.get(url);
-            request = request.header(header::ACCEPT, STAR_ACCEPT_HEADER);
-            if first_request {
-                if let Some(tag) = etag {
-                    request = request.header(header::IF_NONE_MATCH, tag);
+            let response = send_with_transient_retries(|| {
+                let mut request = self.client.get(url.clone());
+                request = request.header(header::ACCEPT, STAR_ACCEPT_HEADER);
+                if first_request {
+                    if let Some(tag) = etag {
+                        request = request.header(header::IF_NONE_MATCH, tag);
+                    }
+                    if let Some(modified) = last_modified {
+                        request = request.header(header::IF_MODIFIED_SINCE, modified);
+                    }
                 }
-                if let Some(modified) = last_modified {
-                    request = request.header(header::IF_MODIFIED_SINCE, modified);
-                }
-            }
-
-            let response = request.send().await.map_err(|e| anyhow!(e))?;
+                request
+            })
+            .await?;
             self.rate_limit.update(response.headers());
             match response.status() {
                 StatusCode::OK => {
@@ -269,7 +273,7 @@ impl GitHubClient {
                 }
                 StatusCode::UNAUTHORIZED => return Err(GitHubApiError::Auth),
                 StatusCode::FORBIDDEN => {
-                    if let Some(wait) = parse_retry_after(&response) {
+                    if let Some(wait) = parse_rate_limit_wait(&response) {
                         return Err(GitHubApiError::RateLimited(wait));
                     }
                     return Err(GitHubApiError::Forbidden);
@@ -329,6 +333,40 @@ impl RateLimitState {
     }
 }
 
+async fn send_with_transient_retries(
+    mut build_request: impl FnMut() -> reqwest::RequestBuilder,
+) -> Result<Response, GitHubApiError> {
+    let mut attempt = 0usize;
+    loop {
+        match build_request().send().await {
+            Ok(response)
+                if response.status().is_server_error() && attempt < MAX_TRANSIENT_RETRIES =>
+            {
+                attempt += 1;
+                tokio::time::sleep(retry_delay(attempt)).await;
+            }
+            Ok(response) => return Ok(response),
+            Err(err) if is_transient_reqwest_error(&err) && attempt < MAX_TRANSIENT_RETRIES => {
+                attempt += 1;
+                tokio::time::sleep(retry_delay(attempt)).await;
+            }
+            Err(err) => return Err(anyhow!(err).into()),
+        }
+    }
+}
+
+fn is_transient_reqwest_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout()
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    TRANSIENT_RETRY_BASE_DELAY * attempt as u32
+}
+
+fn parse_rate_limit_wait(response: &reqwest::Response) -> Option<Duration> {
+    parse_retry_after(response).or_else(|| parse_reset_wait(response))
+}
+
 fn parse_retry_after(response: &reqwest::Response) -> Option<Duration> {
     response
         .headers()
@@ -336,4 +374,22 @@ fn parse_retry_after(response: &reqwest::Response) -> Option<Duration> {
         .and_then(|value| value.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs)
+}
+
+fn parse_reset_wait(response: &reqwest::Response) -> Option<Duration> {
+    let remaining = response
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.parse::<u32>().ok())?;
+    if remaining > 0 {
+        return None;
+    }
+    let reset = response
+        .headers()
+        .get("x-ratelimit-reset")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| raw.parse::<i64>().ok())?;
+    let wait_seconds = reset.saturating_sub(Utc::now().timestamp()) as u64;
+    Some(Duration::from_secs(wait_seconds))
 }

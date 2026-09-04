@@ -4,6 +4,8 @@ use chrono::{TimeZone, Utc};
 use httpmock::prelude::*;
 use rusqlite::Connection;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use url::Url;
 use warp::http::StatusCode;
 
@@ -11,6 +13,7 @@ use hoshiyomi::config::{Config, Mode};
 use hoshiyomi::db::{self, StarFeedRow};
 use hoshiyomi::feed;
 use hoshiyomi::github::{GitHubApiError, GitHubClient};
+use hoshiyomi::pipeline::poll_once;
 use hoshiyomi::server::{self, AppState, SchedulerState};
 
 #[tokio::test]
@@ -53,6 +56,161 @@ async fn github_client_returns_rate_limited_error() {
     }
 }
 
+#[tokio::test]
+async fn github_client_treats_rate_limit_reset_as_rate_limited() {
+    let server = MockServer::start_async().await;
+    let reset_at = Utc::now().timestamp() + 60;
+
+    server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/users/alice/starred")
+                .query_param("per_page", "100")
+                .query_param("page", "1");
+            then.status(403)
+                .header("X-RateLimit-Remaining", "0")
+                .header("X-RateLimit-Reset", reset_at.to_string());
+        })
+        .await;
+
+    let config = Config {
+        github_token: "test-token".into(),
+        db_path: PathBuf::from("/tmp/ignored.db"),
+        max_concurrency: 1,
+        feed_length: 10,
+        default_interval_minutes: 60,
+        min_interval_minutes: 10,
+        max_interval_minutes: 7 * 24 * 60,
+        api_base_url: Url::parse(&server.base_url()).unwrap(),
+        user_agent: "following-stars-rss-test".into(),
+        timeout_secs: 5,
+        mode: Mode::Once,
+    };
+
+    let client = GitHubClient::new(&config).unwrap();
+    let err = client
+        .fetch_starred("alice", None, None, None)
+        .await
+        .expect_err("expected reset-based rate limit error");
+
+    match err {
+        GitHubApiError::RateLimited(wait) => assert!(wait.as_secs() <= 60),
+        other => panic!("expected rate limited error, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn github_client_retries_transient_star_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let success_body = r#"[{"starred_at":"2025-10-18T04:15:00Z","repo":{"full_name":"rust-lang/rust","description":null,"html_url":"https://github.com/rust-lang/rust","language":"Rust","topics":[]}}]"#;
+    let server = tokio::spawn(async move {
+        for response in [
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n".to_string(),
+            format!(
+                concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}"
+                ),
+                success_body.len(),
+                success_body
+            ),
+        ] {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 1024];
+            let _ = socket.read(&mut buffer).await.unwrap();
+            socket.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+
+    let config = Config {
+        github_token: "test-token".into(),
+        db_path: PathBuf::from("/tmp/ignored.db"),
+        max_concurrency: 1,
+        feed_length: 10,
+        default_interval_minutes: 60,
+        min_interval_minutes: 10,
+        max_interval_minutes: 7 * 24 * 60,
+        api_base_url: Url::parse(&format!("http://{addr}")).unwrap(),
+        user_agent: "following-stars-rss-test".into(),
+        timeout_secs: 5,
+        mode: Mode::Once,
+    };
+
+    let client = GitHubClient::new(&config).unwrap();
+    let outcome = client
+        .fetch_starred("alice", None, None, None)
+        .await
+        .expect("transient 500 should be retried");
+
+    match outcome {
+        hoshiyomi::github::StarFetchOutcome::Modified { events, .. } => {
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].repo_full_name, "rust-lang/rust");
+        }
+        other => panic!("expected modified outcome, got {other:?}"),
+    }
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn poll_once_stops_fetching_more_users_after_rate_limit() {
+    let temp = tempfile::NamedTempFile::new().unwrap();
+    db::init(temp.path()).await.unwrap();
+    let server = MockServer::start_async().await;
+
+    server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/user/following")
+                .query_param("per_page", "100")
+                .query_param("page", "1");
+            then.status(200).json_body_obj(&serde_json::json!([
+                {"login": "alice", "id": 1},
+                {"login": "bob", "id": 2}
+            ]));
+        })
+        .await;
+    let alice = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/users/alice/starred")
+                .query_param("per_page", "100")
+                .query_param("page", "1");
+            then.status(403).header("Retry-After", "0");
+        })
+        .await;
+    let bob = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/users/bob/starred")
+                .query_param("per_page", "100")
+                .query_param("page", "1");
+            then.status(200).json_body_obj(&serde_json::json!([]));
+        })
+        .await;
+
+    let config = Config {
+        github_token: "test-token".into(),
+        db_path: temp.path().to_path_buf(),
+        max_concurrency: 1,
+        feed_length: 10,
+        default_interval_minutes: 60,
+        min_interval_minutes: 10,
+        max_interval_minutes: 7 * 24 * 60,
+        api_base_url: Url::parse(&server.base_url()).unwrap(),
+        user_agent: "following-stars-rss-test".into(),
+        timeout_secs: 5,
+        mode: Mode::Once,
+    };
+    let client = Arc::new(GitHubClient::new(&config).unwrap());
+
+    poll_once(&config, client).await.unwrap();
+
+    assert_eq!(alice.hits_async().await, 1);
+    assert_eq!(bob.hits_async().await, 0);
+}
+
 #[test]
 fn feed_builder_includes_expected_fields() {
     let events = vec![StarFeedRow {
@@ -87,8 +245,7 @@ fn feed_builder_includes_expected_fields() {
     assert!(html.contains("GitHub Followings Stars"));
     assert!(html.contains("id=\"search-input\""));
     assert!(html.contains("id=\"language-filter\""));
-    assert!(html.contains("Sort: Newest"));
-    assert!(html.contains("Last updated"));
+    assert!(html.contains("id=\"star-list\""));
 }
 
 #[tokio::test]
@@ -148,5 +305,5 @@ async fn server_routes_serve_feed_and_html() {
     assert!(html_body.contains("GitHub Followings Stars"));
     assert!(html_body.contains("id=\"search-input\""));
     assert!(html_body.contains("id=\"activity-filter\""));
-    assert!(html_body.contains("Sort: Newest"));
+    assert!(html_body.contains("id=\"star-list\""));
 }

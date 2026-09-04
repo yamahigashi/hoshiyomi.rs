@@ -425,7 +425,6 @@ pub async fn recompute_interval(
         let min_clamped = min_interval.max(1);
         let max_clamped = max_interval.max(min_clamped);
         let fallback_default = default_interval.clamp(min_clamped, max_clamped);
-        let fallback_zero = max_clamped;
         let mut interval_minutes = previous_interval.clamp(min_clamped, max_clamped);
         let mut ema = previous_ema;
         let alpha = 0.3f64;
@@ -459,10 +458,7 @@ pub async fn recompute_interval(
         }
 
         star_count = new_star_count;
-        if star_count == 0 {
-            ema = None;
-            interval_minutes = fallback_zero;
-        } else if star_count < 3 {
+        if star_count < 3 {
             ema = None;
             interval_minutes = fallback_default;
         } else if gaps.is_empty() {
@@ -478,7 +474,11 @@ pub async fn recompute_interval(
         }
 
         interval_minutes = interval_minutes.clamp(min_clamped, max_clamped);
-        let activity_tier = derive_activity_tier(interval_minutes);
+        let activity_tier = if star_count < 3 {
+            "low".to_string()
+        } else {
+            derive_activity_tier(interval_minutes)
+        };
 
         Ok(ActivityProfile {
             interval_minutes,
@@ -491,15 +491,43 @@ pub async fn recompute_interval(
 }
 
 pub async fn recent_events_for_feed(db_path: &Path, limit: usize) -> Result<Vec<StarFeedRow>> {
-    use crate::db::star_query::{self, StarQuery};
+    let path = db_path.to_path_buf();
+    let limit = limit.max(1);
+    let rows = tokio::task::spawn_blocking(move || -> rusqlite::Result<Vec<StarFeedRow>> {
+        let conn = Connection::open(path)?;
+        let mut stmt = conn.prepare(
+            "SELECT u.login, s.repo_full_name, s.repo_description, s.repo_language, s.repo_topics,
+                    s.repo_html_url, s.starred_at, s.fetched_at, u.activity_tier, s.id
+             FROM stars s
+             INNER JOIN users u ON u.user_id = s.user_id
+             ORDER BY s.starred_at DESC, s.id DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map([limit as i64], |row| {
+            let starred_at_str: String = row.get(6)?;
+            let fetched_at_str: String = row.get(7)?;
+            Ok(StarFeedRow {
+                login: row.get(0)?,
+                repo_full_name: row.get(1)?,
+                repo_description: row.get(2)?,
+                repo_language: row.get(3)?,
+                repo_topics: parse_topics(row.get(4)?)?,
+                repo_html_url: row.get(5)?,
+                starred_at: parse_datetime_sql(&starred_at_str, 6)?,
+                fetched_at: parse_datetime_sql(&fetched_at_str, 7)?,
+                user_activity_tier: row.get(8)?,
+                ingest_sequence: row.get(9)?,
+            })
+        })?;
 
-    let query = StarQuery {
-        page: 1,
-        page_size: limit.max(1),
-        ..StarQuery::default()
-    };
-    let result = star_query::query_stars(db_path, &query).await?;
-    Ok(result.items)
+        let mut events = Vec::new();
+        for row in rows {
+            events.push(row?);
+        }
+        Ok(events)
+    })
+    .await??;
+    Ok(rows)
 }
 
 #[derive(Debug, Clone)]
@@ -670,7 +698,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(profile.interval_minutes, 60);
-        assert_eq!(profile.activity_tier.as_deref(), Some("high"));
+        assert_eq!(profile.activity_tier.as_deref(), Some("low"));
         assert!(profile.ema_minutes.is_none());
     }
 
@@ -767,9 +795,51 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(profile.interval_minutes, 7 * 24 * 60);
+        assert_eq!(profile.interval_minutes, 60);
         assert_eq!(profile.activity_tier.as_deref(), Some("low"));
         assert!(profile.ema_minutes.is_none());
+    }
+
+    #[tokio::test]
+    async fn recent_events_for_feed_uses_star_time_not_fetch_time() {
+        let temp = NamedTempFile::new().unwrap();
+        init(temp.path()).await.unwrap();
+
+        let conn = Connection::open(temp.path()).unwrap();
+        let now = Utc.with_ymd_and_hms(2025, 10, 20, 0, 0, 0).unwrap();
+        conn.execute(
+            "INSERT INTO users (user_id, login, fetch_interval_minutes, next_check_at, activity_tier, star_count)
+             VALUES (?1, ?2, ?3, ?4, 'low', 0)",
+            params![1, "alice", 60, now.to_rfc3339()],
+        )
+        .unwrap();
+
+        let older_star_fetched_late = Utc.with_ymd_and_hms(2025, 10, 18, 0, 0, 0).unwrap();
+        let newest_star_fetched_early = Utc.with_ymd_and_hms(2025, 10, 19, 0, 0, 0).unwrap();
+        conn.execute(
+            "INSERT INTO stars (user_id, repo_full_name, repo_description, repo_language, repo_topics, repo_html_url, starred_at, fetched_at)
+             VALUES (1, 'example/older', NULL, NULL, NULL, 'https://example.com/older', ?1, ?2)",
+            params![
+                older_star_fetched_late.to_rfc3339(),
+                (now + Duration::minutes(10)).to_rfc3339()
+            ],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO stars (user_id, repo_full_name, repo_description, repo_language, repo_topics, repo_html_url, starred_at, fetched_at)
+             VALUES (1, 'example/newest', NULL, NULL, NULL, 'https://example.com/newest', ?1, ?2)",
+            params![
+                newest_star_fetched_early.to_rfc3339(),
+                now.to_rfc3339()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+
+        let rows = recent_events_for_feed(temp.path(), 1).await.unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].repo_full_name, "example/newest");
     }
 
     #[test]

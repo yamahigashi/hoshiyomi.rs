@@ -11,50 +11,21 @@
   <body>
     <a class="skip-link" href="#star-list">Skip to results</a>
 
-    <header>
-      <h1>GitHub Followings Stars</h1>
-      <p class="timestamp">Last updated: __LAST_UPDATED__</p>
+    <header class="site-header">
+      <h1 class="wordmark">hoshiyomi</h1>
+      <p class="tagline">Stars from the people you follow</p>
     </header>
-    <section id="summary-strip" class="summary-strip" aria-live="polite">
-      <div id="summary-count" class="summary-primary">Preparing summary…</div>
-      <div class="summary-meta">
-        <span id="summary-unseen" class="summary-badge" hidden></span>
-        <div id="summary-filters" class="summary-filters" hidden></div>
-      </div>
-    </section>
-    <div id="sync-bar" class="sync-bar">
-      <span id="sync-status">Last synced: never</span>
-      <span id="sync-stale-badge" class="sync-badge" hidden>Stale</span>
-      <div class="sync-actions">
-        <button id="mark-seen-button" type="button" disabled>Mark all seen</button>
-        <button id="refresh-button" type="button">Refresh now</button>
-      </div>
-    </div>
-    <section class="controls" aria-label="Filtering controls">
-      <label class="control" for="search-input">Search
-        <input id="search-input" type="search" placeholder="Search by repo, user, description…" autocomplete="off">
-      </label>
-      <label class="control" for="language-filter">Language
-        <select id="language-filter">
+
+    <section class="toolbar" aria-label="Filtering controls">
+      <input id="search-input" class="toolbar__search" type="search" placeholder="Search repositories, users, descriptions…" autocomplete="off" aria-label="Search">
+      <div class="toolbar__selects">
+        <select id="language-filter" aria-label="Language">
           <option value="all">All languages</option>
         </select>
-      </label>
-      <label class="control" for="activity-filter">Activity
-        <select id="activity-filter">
+        <select id="activity-filter" aria-label="Activity">
           <option value="all">All activity levels</option>
         </select>
-      </label>
-      <button id="sort-toggle" type="button" aria-pressed="false">Sort: Newest</button>
-      <button id="density-toggle" type="button" aria-pressed="false">Layout: Comfortable</button>
-    </section>
-
-    <section id="preset-bar" class="preset-bar" aria-label="Saved view presets">
-      <div class="preset-bar__header">
-        <h2 class="preset-bar__title">Saved views</h2>
-        <button id="preset-save-button" type="button">Save current view</button>
       </div>
-      <p class="preset-bar__hint" id="preset-hint">Capture your favorite filter combinations and recall them later or via keyboard shortcuts (Alt+1…Alt+5).</p>
-      <div id="preset-list" class="preset-list" role="list" aria-describedby="preset-hint"></div>
     </section>
 
     <div id="quick-filters" class="quick-filters" hidden></div>
@@ -62,29 +33,18 @@
       <span id="user-filter-label"></span>
       <button id="user-filter-clear" type="button" class="user-filter-clear">Clear</button>
     </div>
-    <div id="status-line" class="status-line">Loading…</div>
+    <div id="status-line" class="status-line" role="status">Loading…</div>
     <div id="error-banner" class="error-banner" role="alert" aria-hidden="true">
       <span id="error-message"></span>
       <button id="retry-button" type="button">Retry</button>
     </div>
-    <div id="result-count" class="status-line" hidden></div>
-    <div id="pagination" class="pagination" hidden>
-      <div id="pagination-info" class="pagination-info"></div>
-      <div class="pagination-controls">
-        <button id="page-prev" type="button" aria-label="Previous page">Previous</button>
-        <button id="page-next" type="button" aria-label="Next page">Next</button>
-      </div>
-      <label class="page-size-control">Page size
-        <select id="page-size">
-          <option value="10">10</option>
-          <option value="25">25</option>
-          <option value="50">50</option>
-          <option value="100">100</option>
-        </select>
-      </label>
-    </div>
     <ul id="star-list" class="star-list" aria-live="polite"></ul>
     <div id="virtual-status" class="status-line" aria-live="polite" hidden></div>
+    <nav id="pagination" class="pagination" aria-label="Pagination" hidden>
+      <button id="page-prev" type="button" aria-label="Previous page">← Previous</button>
+      <div id="pagination-info" class="pagination-info"></div>
+      <button id="page-next" type="button" aria-label="Next page">Next →</button>
+    </nav>
     <noscript>
       <p class="empty-state">JavaScript is required to explore stars interactively. Enable it and reload to search and filter.</p>
     </noscript>
@@ -112,38 +72,10 @@
             <dd>Cycle language filter</dd>
           </div>
           <div>
-            <dt>M</dt>
-            <dd>Mark new items as seen</dd>
-          </div>
-          <div>
             <dt>R</dt>
             <dd>Refresh now</dd>
           </div>
-          <div>
-            <dt>Alt + 1…5</dt>
-            <dd>Apply saved view 1–5</dd>
-          </div>
         </dl>
-      </div>
-    </div>
-
-    <div id="preset-modal" class="preset-modal" role="dialog" aria-modal="true" aria-labelledby="preset-modal-title" hidden>
-      <div class="preset-modal__panel" role="document">
-        <div class="preset-modal__header">
-          <h2 id="preset-modal-title">Save current view</h2>
-          <button id="preset-modal-close" type="button" class="preset-modal__close" aria-label="Close saved view dialog">×</button>
-        </div>
-        <form id="preset-form" class="preset-form">
-          <label class="preset-form__label" for="preset-name-input">Preset name
-            <input id="preset-name-input" name="name" type="text" maxlength="40" required autocomplete="off" placeholder="e.g., Rust, High activity">
-          </label>
-          <div class="preset-form__actions">
-            <button id="preset-delete-button" type="button" class="preset-form__secondary" hidden>Delete preset</button>
-            <div class="preset-form__spacer"></div>
-            <button id="preset-cancel-button" type="button" class="preset-form__secondary">Cancel</button>
-            <button id="preset-confirm-button" type="submit">Save</button>
-          </div>
-        </form>
       </div>
     </div>
     <script>

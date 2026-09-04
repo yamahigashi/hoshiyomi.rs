@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
@@ -22,9 +23,54 @@ pub async fn poll_once(config: &Config, client: Arc<GitHubClient>) -> Result<()>
         return Ok(());
     }
 
+    let mut pending = VecDeque::from(due);
     let semaphore = Arc::new(Semaphore::new(config.max_concurrency));
     let mut handles = futures::stream::FuturesUnordered::new();
-    for user in due {
+    schedule_due_users(
+        &mut pending,
+        &mut handles,
+        semaphore.clone(),
+        client.clone(),
+        config,
+    )
+    .await;
+
+    let mut stop_scheduling = false;
+    while let Some(result) = handles.next().await {
+        match result {
+            Ok(Ok(ProcessUserResult::Completed)) => {}
+            Ok(Ok(ProcessUserResult::RateLimited)) => stop_scheduling = true,
+            Ok(Err(err)) => return Err(err),
+            Err(join_err) => return Err(join_err.into()),
+        }
+        if !stop_scheduling {
+            schedule_due_users(
+                &mut pending,
+                &mut handles,
+                semaphore.clone(),
+                client.clone(),
+                config,
+            )
+            .await;
+        }
+    }
+
+    Ok(())
+}
+
+async fn schedule_due_users(
+    pending: &mut VecDeque<UserRecord>,
+    handles: &mut futures::stream::FuturesUnordered<
+        tokio::task::JoinHandle<Result<ProcessUserResult>>,
+    >,
+    semaphore: Arc<Semaphore>,
+    client: Arc<GitHubClient>,
+    config: &Config,
+) {
+    while handles.len() < config.max_concurrency {
+        let Some(user) = pending.pop_front() else {
+            break;
+        };
         let permit = semaphore
             .clone()
             .acquire_owned()
@@ -39,16 +85,6 @@ pub async fn poll_once(config: &Config, client: Arc<GitHubClient>) -> Result<()>
             result
         }));
     }
-
-    while let Some(result) = handles.next().await {
-        match result {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => return Err(err),
-            Err(join_err) => return Err(join_err.into()),
-        }
-    }
-
-    Ok(())
 }
 
 pub async fn build_feed_xml(config: &Config) -> Result<String> {
@@ -86,7 +122,7 @@ pub async fn process_user(
     config: &Config,
     db_path: &std::path::Path,
     user: UserRecord,
-) -> Result<()> {
+) -> Result<ProcessUserResult> {
     let known_latest = user.last_starred_at;
     let outcome = client
         .fetch_starred(
@@ -138,6 +174,7 @@ pub async fn process_user(
             );
             defer_user(db_path, user.user_id, wait).await?;
             tokio::time::sleep(wait).await;
+            return Ok(ProcessUserResult::RateLimited);
         }
         Err(GitHubApiError::Auth) => {
             return Err(anyhow!(
@@ -153,5 +190,11 @@ pub async fn process_user(
         }
         Err(GitHubApiError::Other(err)) => return Err(err),
     }
-    Ok(())
+    Ok(ProcessUserResult::Completed)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProcessUserResult {
+    Completed,
+    RateLimited,
 }
